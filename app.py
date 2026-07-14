@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from s3_uploader import upload_job_artifacts, list_all_clips, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
+# S3 Uploader imports disabled in local mode
 
 load_dotenv()
 
@@ -186,6 +186,26 @@ THUMBNAILS_DIR = os.path.join(OUTPUT_DIR, "thumbnails")
 os.makedirs(THUMBNAILS_DIR, exist_ok=True)
 app.mount("/thumbnails", StaticFiles(directory=THUMBNAILS_DIR), name="thumbnails")
 
+# ─── Config endpoint (called by frontend on load) ───────────────────────────
+
+@app.get("/api/config")
+async def get_config():
+    """
+    Returns server-side feature flags so the frontend knows which features
+    are available in this local-mode build.
+    """
+    return {
+        "mode": "local",
+        "s3_enabled": False,
+        "social_posting_enabled": False,
+        "ugc_saas_enabled": False,
+        "translate_enabled": False,
+        "youtube_disabled": DISABLE_YOUTUBE_URL,
+        "max_concurrent_jobs": MAX_CONCURRENT_JOBS,
+    }
+
+
+
 class ProcessRequest(BaseModel):
     url: str
 
@@ -273,9 +293,8 @@ async def run_job(job_id, job_data):
             jobs[job_id]['status'] = 'completed'
             jobs[job_id]['logs'].append("Process finished successfully.")
             
-            # Start S3 upload in background (silent, non-blocking)
-            loop = asyncio.get_event_loop()
-            loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
+            # S3 upload DISABLED — clips are saved locally only.
+            # Files are already in output/<job_id>/ on disk.
             
             # Find result JSON
             json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -361,7 +380,8 @@ async def process_endpoint(
     os.makedirs(job_output_dir, exist_ok=True)
 
     # Prepare Command
-    cmd = ["python", "-u", "main.py"] # -u for unbuffered
+    import sys
+    cmd = [sys.executable, "-u", "main.py"]
     env = os.environ.copy()
     env["GEMINI_API_KEY"] = api_key # Override with key from request
 
@@ -520,6 +540,13 @@ async def edit_clip(
                 # Let's hope shutil.move / os.rename works.
                 if os.path.exists(safe_output_path):
                     shutil.move(safe_output_path, output_path)
+                    try:
+                        shorts_dir = os.path.join("output", "shorts")
+                        os.makedirs(shorts_dir, exist_ok=True)
+                        shutil.copy2(output_path, os.path.join(shorts_dir, edited_filename))
+                        print(f"✅ Saved edited local copy to: {os.path.join(shorts_dir, edited_filename)}")
+                    except Exception as copy_err:
+                        print(f"⚠️ Failed to copy edited video to output/shorts/: {copy_err}")
                 
                 return filter_data
             finally:
@@ -833,6 +860,16 @@ async def add_subtitles(req: SubtitleRequest):
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, run_burn)
         
+        # Copy to output/shorts/
+        try:
+            shorts_dir = os.path.join("output", "shorts")
+            os.makedirs(shorts_dir, exist_ok=True)
+            import shutil
+            shutil.copy2(output_path, os.path.join(shorts_dir, output_filename))
+            print(f"✅ Saved subtitled local copy to: {os.path.join(shorts_dir, output_filename)}")
+        except Exception as copy_err:
+            print(f"⚠️ Failed to copy subtitled video to output/shorts/: {copy_err}")
+        
     except Exception as e:
         print(f"❌ Subtitle Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -920,6 +957,16 @@ async def add_hook(req: HookRequest):
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, run_hook)
         
+        # Copy to output/shorts/
+        try:
+            shorts_dir = os.path.join("output", "shorts")
+            os.makedirs(shorts_dir, exist_ok=True)
+            import shutil
+            shutil.copy2(output_path, os.path.join(shorts_dir, output_filename))
+            print(f"✅ Saved hook local copy to: {os.path.join(shorts_dir, output_filename)}")
+        except Exception as copy_err:
+            print(f"⚠️ Failed to copy hook video to output/shorts/: {copy_err}")
+        
     except Exception as e:
         print(f"❌ Hook Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -962,84 +1009,15 @@ async def translate_clip(
     req: TranslateRequest,
     x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key")
 ):
-    """Translate a video clip to a different language using ElevenLabs dubbing."""
-    if not x_elevenlabs_key:
-        raise HTTPException(status_code=400, detail="Missing X-ElevenLabs-Key header")
-
-    if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    job = jobs[req.job_id]
-    output_dir = os.path.join(OUTPUT_DIR, req.job_id)
-    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-
-    if not json_files:
-        raise HTTPException(status_code=404, detail="Metadata not found")
-
-    with open(json_files[0], 'r') as f:
-        data = json.load(f)
-
-    clips = data.get('shorts', [])
-    if req.clip_index >= len(clips):
-        raise HTTPException(status_code=404, detail="Clip not found")
-
-    clip_data = clips[req.clip_index]
-
-    # Video Path
-    if req.input_filename:
-        filename = os.path.basename(req.input_filename)
-    else:
-        filename = clip_data.get('video_url', '').split('/')[-1]
-        if not filename:
-             base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
-             filename = f"{base_name}_clip_{req.clip_index+1}.mp4"
-
-    input_path = os.path.join(output_dir, filename)
-    if not os.path.exists(input_path):
-        raise HTTPException(status_code=404, detail=f"Video file not found: {input_path}")
-
-    # Output video with language suffix
-    base, ext = os.path.splitext(filename)
-    output_filename = f"translated_{req.target_language}_{base}{ext}"
-    output_path = os.path.join(output_dir, output_filename)
-
-    try:
-        # Run translation in thread pool (blocking API calls)
-        def run_translate():
-            return translate_video(
-                video_path=input_path,
-                output_path=output_path,
-                target_language=req.target_language,
-                api_key=x_elevenlabs_key,
-                source_language=req.source_language,
-            )
-
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, run_translate)
-
-    except Exception as e:
-        print(f"❌ Translation Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-    # Update InMemory Jobs
-    if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
-
-    # Update Metadata on Disk
-    try:
-        if req.clip_index < len(clips):
-            clips[req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
-            data['shorts'] = clips
-            with open(json_files[0], 'w') as f:
-                json.dump(data, f, indent=4)
-                print(f"✅ Metadata updated with translated video for clip {req.clip_index}")
-    except Exception as e:
-        print(f"⚠️ Failed to update metadata.json: {e}")
-
-    return {
-        "success": True,
-        "new_video_url": f"/videos/{req.job_id}/{output_filename}"
-    }
+    """
+    DISABLED — ElevenLabs voice dubbing/translation has been removed.
+    This is a local-mode build; upload translations manually.
+    """
+    raise HTTPException(
+        status_code=501,
+        detail="Voice translation (ElevenLabs dubbing) is disabled in local mode. "
+               "Download your clip and use a local dubbing tool instead."
+    )
 
 class SocialPostRequest(BaseModel):
     job_id: str
@@ -1057,143 +1035,28 @@ import httpx
 
 @app.post("/api/social/post")
 async def post_to_socials(req: SocialPostRequest):
-    if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-    
-    job = jobs[req.job_id]
-    if 'result' not in job or 'clips' not in job['result']:
-        raise HTTPException(status_code=400, detail="Job result not available")
-        
-    try:
-        clip = job['result']['clips'][req.clip_index]
-        # Video URL is relative /videos/..., we need absolute file path
-        # clip['video_url'] is like "/videos/{job_id}/{filename}"
-        # We constructed it as: f"/videos/{job_id}/{clip_filename}"
-        # And file is at f"{OUTPUT_DIR}/{job_id}/{clip_filename}"
-        
-        filename = clip['video_url'].split('/')[-1]
-        file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
-        
-        if not os.path.exists(file_path):
-             raise HTTPException(status_code=404, detail=f"Video file not found: {file_path}")
+    """
+    DISABLED — Automated social media posting has been removed.
+    Download your clips and upload to TikTok / Instagram / YouTube manually.
+    """
+    raise HTTPException(
+        status_code=501,
+        detail="Auto-posting to social media is disabled in local mode. Upload your clips manually."
+    )
 
-        # Construct parameters for Upload-Post API
-        # Fallbacks
-        final_title = req.title or clip.get('title', 'Viral Short')
-        final_description = req.description or clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or "Check this out!"
-        
-        # Prepare form data
-        url = "https://api.upload-post.com/api/upload"
-        headers = {
-            "Authorization": f"Apikey {req.api_key}"
-        }
-        
-        # Prepare data as dict (httpx handles lists for multiple values)
-        data_payload = {
-            "user": req.user_id,
-            "title": final_title,
-            "platform[]": req.platforms, # Pass list directly
-            "async_upload": "true"  # Enable async upload
-        }
-
-        # Add scheduling if present
-        if req.scheduled_date:
-            data_payload["scheduled_date"] = req.scheduled_date
-            if req.timezone:
-                data_payload["timezone"] = req.timezone
-        
-        # Add Platform specifics
-        if "tiktok" in req.platforms:
-             data_payload["tiktok_title"] = final_description
-             
-        if "instagram" in req.platforms:
-             data_payload["instagram_title"] = final_description
-             data_payload["media_type"] = "REELS"
-
-        if "youtube" in req.platforms:
-             yt_title = req.title or clip.get('video_title_for_youtube_short', final_title)
-             data_payload["youtube_title"] = yt_title
-             data_payload["youtube_description"] = final_description
-             data_payload["privacyStatus"] = "public"
-
-        # Send File
-        # httpx AsyncClient requires async file reading or bytes. 
-        # Since we have MAX_FILE_SIZE_MB, reading into memory is safe-ish.
-        with open(file_path, "rb") as f:
-            file_content = f.read()
-            
-        files = {
-            "video": (filename, file_content, "video/mp4")
-        }
-
-        # Switch to synchronous Client to avoid "sync request with AsyncClient" error with multipart/files
-        with httpx.Client(timeout=120.0) as client:
-            print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
-            response = client.post(url, headers=headers, data=data_payload, files=files)
-            
-        if response.status_code not in [200, 201, 202]: # Added 201
-             print(f"❌ Upload-Post Error: {response.text}")
-             raise HTTPException(status_code=response.status_code, detail=f"Vendor API Error: {response.text}")
-
-        return response.json()
-
-    except Exception as e:
-        print(f"❌ Social Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/social/user")
 async def get_social_user(api_key: str = Header(..., alias="X-Upload-Post-Key")):
-    """Proxy to fetch user ID from Upload-Post"""
-    if not api_key:
-         raise HTTPException(status_code=400, detail="Missing X-Upload-Post-Key header")
-         
-    url = "https://api.upload-post.com/api/uploadposts/users"
-    print(f"🔍 Fetching User ID from: {url}")
-    headers = {"Authorization": f"Apikey {api_key}"}
-    
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code != 200:
-                print(f"❌ Upload-Post User Fetch Error: {resp.text}")
-                raise HTTPException(status_code=resp.status_code, detail=f"Failed to fetch user: {resp.text}")
-            
-            data = resp.json()
-            print(f"🔍 Upload-Post User Response: {data}")
-            
-            user_id = None
-            # The structure is {'success': True, 'profiles': [{'username': '...'}, ...]}
-            profiles_list = []
-            if isinstance(data, dict):
-                 raw_profiles = data.get('profiles', [])
-                 if isinstance(raw_profiles, list):
-                     for p in raw_profiles:
-                         username = p.get('username')
-                         if username:
-                             # Determine connected platforms
-                             socials = p.get('social_accounts', {})
-                             connected = []
-                             # Check typical platforms
-                             for platform in ['tiktok', 'instagram', 'youtube']:
-                                 account_info = socials.get(platform)
-                                 # If it's a dict and typically has data, or just not empty string
-                                 if isinstance(account_info, dict):
-                                     connected.append(platform)
-                             
-                             profiles_list.append({
-                                 "username": username,
-                                 "connected": connected
-                             })
-            
-            if not profiles_list:
-                # Fallback if no profiles found
-                return {"profiles": [], "error": "No profiles found"}
-                
-            return {"profiles": profiles_list}
-            
-            
-        except Exception as e:
-             raise HTTPException(status_code=500, detail=str(e))
+    """
+    DISABLED — Social account management has been removed in local mode.
+    """
+    raise HTTPException(
+        status_code=501,
+        detail="Social account management is disabled in local mode."
+    )
+
+
+
 
 # --- Thumbnail Studio Endpoints ---
 
@@ -1528,729 +1391,152 @@ async def thumbnail_publish(
     api_key: str = Form(...),
     user_id: str = Form(...),
 ):
-    """Kick off a background upload to YouTube via Upload-Post and return immediately."""
-    if session_id not in thumbnail_sessions:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    session = thumbnail_sessions[session_id]
-    video_path = session.get("video_path")
-    if not video_path or not os.path.exists(video_path):
-        raise HTTPException(status_code=404, detail="Original video file not found")
-
-    # Resolve thumbnail path from URL
-    thumb_relative = thumbnail_url.lstrip("/")
-    if thumb_relative.startswith("thumbnails/"):
-        thumb_path = os.path.join(OUTPUT_DIR, thumb_relative)
-    else:
-        thumb_path = os.path.join(THUMBNAILS_DIR, thumb_relative)
-
-    if not os.path.exists(thumb_path):
-        raise HTTPException(status_code=404, detail=f"Thumbnail file not found: {thumb_path}")
-
-    # Generate a unique ID for this publish job so the frontend can poll
-    publish_id = str(uuid.uuid4())
-    publish_jobs[publish_id] = {"status": "uploading", "result": None, "error": None}
-
-    def do_upload():
-        """Runs in a thread via BackgroundTasks — does the actual multipart upload."""
-        try:
-            upload_url = "https://api.upload-post.com/api/upload"
-            headers = {"Authorization": f"Apikey {api_key}"}
-            data_payload = {
-                "user": user_id,
-                "platform[]": ["youtube"],
-                "title": title,          # required base field (fallback)
-                "async_upload": "true",
-                "youtube_title": title,
-                "youtube_description": description,
-                "privacyStatus": "public",
-            }
-            video_filename = os.path.basename(video_path)
-            thumb_filename = os.path.basename(thumb_path)
-
-            print(f"📡 [Thumbnail] Publishing to YouTube via Upload-Post... (publish_id={publish_id})")
-            with open(video_path, "rb") as vf, open(thumb_path, "rb") as tf:
-                files = {
-                    "video": (video_filename, vf.read(), "video/mp4"),
-                    "thumbnail": (thumb_filename, tf.read(), "image/jpeg"),
-                }
-
-            # Use a long timeout — video uploads can take several minutes
-            with httpx.Client(timeout=600.0) as client:
-                response = client.post(upload_url, headers=headers, data=data_payload, files=files)
-
-            if response.status_code not in [200, 201, 202]:
-                err = f"Upload-Post API Error ({response.status_code}): {response.text}"
-                print(f"❌ {err}")
-                publish_jobs[publish_id]["status"] = "failed"
-                publish_jobs[publish_id]["error"] = err
-            else:
-                print(f"✅ [Thumbnail] Published successfully (publish_id={publish_id})")
-                publish_jobs[publish_id]["status"] = "done"
-                publish_jobs[publish_id]["result"] = response.json()
-
-        except Exception as e:
-            err = str(e)
-            print(f"❌ Thumbnail Publish Background Error: {err}")
-            publish_jobs[publish_id]["status"] = "failed"
-            publish_jobs[publish_id]["error"] = err
-
-    background_tasks.add_task(do_upload)
-    return {"publish_id": publish_id, "status": "uploading"}
+    """
+    DISABLED — Auto-publishing to YouTube has been removed in local mode.
+    Download the thumbnail and video, then upload them manually.
+    """
+    raise HTTPException(
+        status_code=501,
+        detail="Auto-publish to YouTube is disabled in local mode. Upload manually."
+    )
 
 
 @app.get("/api/thumbnail/publish/status/{publish_id}")
 async def thumbnail_publish_status(publish_id: str):
-    """Poll the status of a background publish job."""
-    if publish_id not in publish_jobs:
-        raise HTTPException(status_code=404, detail="Publish job not found")
-    return publish_jobs[publish_id]
+    """DISABLED — publish jobs are not tracked in local mode."""
+    raise HTTPException(status_code=501, detail="Publish jobs disabled in local mode.")
 
 
-# @app.get("/api/gallery/clips")
-# async def get_gallery_clips(limit: int = 20, offset: int = 0, refresh: bool = False):
-#     """
-#     Fetch clips from S3 for the gallery with pagination.
-#
-#     Args:
-#         limit: Number of clips to return (default 20, max 100)
-#         offset: Starting position for pagination
-#         refresh: Force refresh cache
-#     """
-#     try:
-#         # Clamp limit to reasonable values
-#         limit = min(max(1, limit), 100)
-#
-#         # Get clips (uses cache internally)
-#         all_clips = list_all_clips(limit=limit + offset, force_refresh=refresh)
-#
-#         # Apply offset for pagination
-#         clips = all_clips[offset:offset + limit]
-#
-#         return {
-#             "clips": clips,
-#             "total": len(all_clips),
-#             "limit": limit,
-#             "offset": offset,
-#             "has_more": len(all_clips) > offset + limit
-#         }
-#     except Exception as e:
-#         print(f"❌ Gallery Error: {e}")
-#         raise HTTPException(status_code=500, detail=str(e))
+
+
+
+# /api/gallery/clips — DISABLED: S3 gallery removed in local mode.
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# SaaSShorts: AI UGC Video Generator for SaaS Products
+# SaaSShorts — DISABLED in local mode
+# AI UGC actor generation, ElevenLabs TTS, fal.ai image generation,
+# and S3 gallery upload have all been stripped out.
+# The endpoints below return 501 so the frontend can surface a clear error.
 # ═══════════════════════════════════════════════════════════════════════
 
-from saasshorts import (
-    scrape_website,
-    research_saas_online,
-    analyze_saas,
-    generate_scripts,
-    generate_full_video,
-    generate_actor_images,
-    get_elevenlabs_voices,
-    DEFAULT_VOICES,
-)
-
-# State for SaaSShorts jobs (separate from video processing jobs)
-saas_jobs: Dict[str, Dict] = {}
-
-
-class SaaSAnalyzeRequest(BaseModel):
-    url: Optional[str] = None
-    description: Optional[str] = None  # Manual product/business description
-    num_scripts: int = 3
-    style: str = "ugc"
-    language: str = "en"
-    actor_gender: str = "female"
+# saasshorts imports removed — module not loaded in local mode.
 
 
 @app.post("/api/saasshorts/analyze")
-async def saasshorts_analyze(
-    req: SaaSAnalyzeRequest,
-    x_gemini_key: Optional[str] = Header(None, alias="X-Gemini-Key"),
-):
-    """Analyze a URL or manual description and generate video scripts."""
-    gemini_key = x_gemini_key or os.environ.get("GEMINI_API_KEY")
-    if not gemini_key:
-        raise HTTPException(status_code=400, detail="Missing Gemini API Key")
-
-    if not req.url and not req.description:
-        raise HTTPException(status_code=400, detail="Provide a URL or a product description")
-
-    try:
-        loop = asyncio.get_event_loop()
-
-        def run_analysis():
-            web_research = None
-
-            if req.url and req.url.strip():
-                # URL provided: full scrape + research pipeline
-                scraped = scrape_website(req.url)
-                web_research = research_saas_online(req.url, gemini_key)
-                analysis = analyze_saas(scraped, gemini_key, web_research=web_research)
-            else:
-                # Manual description: build analysis from description
-                analysis = {
-                    "product_name": req.description.split(",")[0].strip()[:60] if req.description else "Product",
-                    "description": req.description,
-                    "value_proposition": req.description,
-                    "target_audience": "general audience",
-                    "key_features": [req.description],
-                    "pain_points": [],
-                    "tone": "casual and authentic",
-                }
-
-            scripts = generate_scripts(analysis, gemini_key, req.num_scripts, req.style, req.language, req.actor_gender)
-            return {
-                "analysis": analysis,
-                "scripts": scripts,
-                "web_research": web_research,
-            }
-
-        result = await loop.run_in_executor(None, run_analysis)
-        return result
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSActorRequest(BaseModel):
-    actor_description: str
-    num_options: int = 3
-    product_description: Optional[str] = None
+async def saasshorts_analyze_disabled(request: Request):
+    raise HTTPException(
+        status_code=501,
+        detail="AI UGC SaaS Shorts is disabled in local mode."
+    )
 
 
 @app.post("/api/saasshorts/actor-upload")
-async def saasshorts_actor_upload(file: UploadFile = File(...)):
-    """Upload a custom actor image (stored locally only, not S3)."""
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
-
-    try:
-        content = await file.read()
-
-        # Validate minimum size
-        if len(content) < 1000:
-            raise HTTPException(status_code=400, detail="File too small to be a valid image")
-
-        upload_id = uuid.uuid4().hex[:8]
-        upload_dir = os.path.join(OUTPUT_DIR, "actor_uploads")
-        os.makedirs(upload_dir, exist_ok=True)
-        filename = f"custom_{upload_id}.png"
-        file_path = os.path.join(upload_dir, filename)
-
-        with open(file_path, "wb") as f:
-            f.write(content)
-
-        return {"url": f"/videos/actor_uploads/{filename}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def saasshorts_actor_upload_disabled():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.post("/api/saasshorts/actor-options")
-async def saasshorts_actor_options(
-    req: SaaSActorRequest,
-    x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-):
-    """Generate multiple actor image options for the user to choose from."""
-    fal_key = x_fal_key
-    if not fal_key:
-        raise HTTPException(status_code=400, detail="Missing fal.ai API Key")
-
-    try:
-        job_id = str(uuid.uuid4())
-        out_dir = os.path.join(OUTPUT_DIR, f"saas_actors_{job_id}")
-        os.makedirs(out_dir, exist_ok=True)
-
-        loop = asyncio.get_running_loop()
-        import functools
-        paths = await loop.run_in_executor(
-            None,
-            functools.partial(
-                generate_actor_images,
-                req.actor_description, fal_key, out_dir, "actor", req.num_options,
-                product_description=req.product_description,
-            ),
-        )
-
-        # Upload each actor image to public S3 with description
-        desc = req.actor_description
-        if req.product_description:
-            desc += f" (holding {req.product_description})"
-        urls = []
-        for p in paths:
-            s3_url = upload_actor_to_s3(p, description=desc)
-            if s3_url:
-                urls.append(s3_url)
-            else:
-                # Fallback to local URL if S3 fails
-                urls.append(f"/videos/saas_actors_{job_id}/{os.path.basename(p)}")
-
-        return {"images": urls}
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def saasshorts_actor_options_disabled(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.get("/api/saasshorts/gallery")
-async def saasshorts_video_gallery(limit: int = 50):
-    """List all UGC videos from the public gallery."""
-    try:
-        loop = asyncio.get_running_loop()
-        videos = await loop.run_in_executor(None, list_video_gallery, limit)
-        return {"videos": videos, "total": len(videos)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSPostRequest(BaseModel):
-    job_id: str
-    api_key: str
-    user_id: str
-    platforms: List[str]
-    title: Optional[str] = None
-    description: Optional[str] = None
-    scheduled_date: Optional[str] = None
-    timezone: Optional[str] = "UTC"
+async def saasshorts_gallery_disabled():
+    raise HTTPException(status_code=501, detail="AI UGC gallery is disabled in local mode.")
 
 
 @app.post("/api/saasshorts/post")
-async def saasshorts_post_to_socials(req: SaaSPostRequest):
-    """Post an AI Shorts video to social media via Upload-Post."""
-    if req.job_id not in saas_jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    job = saas_jobs[req.job_id]
-    result = job.get("result")
-    if not result or not result.get("video_url"):
-        raise HTTPException(status_code=400, detail="No video available for this job")
-
-    try:
-        # Resolve video file path
-        video_url = result["video_url"]  # e.g. /videos/saas_xxx/slug_final.mp4
-        rel_path = video_url.replace("/videos/", "")
-        file_path = os.path.join(OUTPUT_DIR, rel_path)
-
-        if not os.path.exists(file_path):
-            raise HTTPException(status_code=404, detail=f"Video file not found")
-
-        script = result.get("script", {})
-        final_title = req.title or script.get("title", "AI Short")
-        final_description = req.description or script.get("caption", "")
-        if not final_description:
-            final_description = script.get("full_narration", "Check this out!")
-
-        url = "https://api.upload-post.com/api/upload"
-        headers = {"Authorization": f"Apikey {req.api_key}"}
-
-        data_payload = {
-            "user": req.user_id,
-            "title": final_title,
-            "platform[]": req.platforms,
-            "async_upload": "true",
-        }
-
-        if req.scheduled_date:
-            data_payload["scheduled_date"] = req.scheduled_date
-            if req.timezone:
-                data_payload["timezone"] = req.timezone
-
-        if "tiktok" in req.platforms:
-            data_payload["tiktok_title"] = final_description
-        if "instagram" in req.platforms:
-            data_payload["instagram_title"] = final_description
-            data_payload["media_type"] = "REELS"
-        if "youtube" in req.platforms:
-            data_payload["youtube_title"] = final_title
-            data_payload["youtube_description"] = final_description
-            data_payload["privacyStatus"] = "public"
-
-        filename = os.path.basename(file_path)
-        with open(file_path, "rb") as f:
-            file_content = f.read()
-
-        files = {"video": (filename, file_content, "video/mp4")}
-
-        with httpx.Client(timeout=120.0) as client:
-            print(f"📡 [AI Shorts] Sending to Upload-Post: {req.platforms}")
-            response = client.post(url, headers=headers, data=data_payload, files=files)
-
-        if response.status_code not in [200, 201, 202]:
-            raise HTTPException(status_code=response.status_code, detail=f"Upload-Post Error: {response.text}")
-
-        return response.json()
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"❌ [AI Shorts] Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/gallery", response_class=HTMLResponse)
-async def gallery_html_page():
-    """SEO gallery page with all generated UGC videos."""
-    import html as html_mod
-    loop = asyncio.get_running_loop()
-    videos = await loop.run_in_executor(None, list_video_gallery, 100)
-
-    cards_html = ""
-    ld_items = []
-    for i, v in enumerate(videos):
-        title = html_mod.escape(v.get("title", "Untitled"))
-        video_url = v.get("video_url", "")
-        actor_url = v.get("actor_url", "")
-        video_id = v.get("video_id", "")
-        duration = v.get("duration", 0)
-        mode = v.get("video_mode", "")
-        product = html_mod.escape(v.get("product_name", ""))
-        caption = html_mod.escape(v.get("caption", "")[:120])
-
-        mode_badge = '<span style="background:#22c55e;color:#000;padding:2px 8px;border-radius:9999px;font-size:10px;font-weight:700">LOW COST</span>' if mode == "lowcost" else '<span style="background:#8b5cf6;color:#fff;padding:2px 8px;border-radius:9999px;font-size:10px;font-weight:700">PREMIUM</span>'
-
-        cards_html += f'''
-        <a href="/video/{video_id}" style="text-decoration:none;color:inherit">
-          <div style="background:#18181b;border-radius:16px;overflow:hidden;border:1px solid #27272a;transition:transform 0.2s" onmouseover="this.style.transform='scale(1.02)'" onmouseout="this.style.transform='scale(1)'">
-            <div style="position:relative;aspect-ratio:9/16;background:#000">
-              <video src="{video_url}" poster="{actor_url}" muted playsinline preload="metadata"
-                     onmouseenter="this.play()" onmouseleave="this.pause();this.currentTime=0"
-                     style="width:100%;height:100%;object-fit:cover"></video>
-              <div style="position:absolute;top:8px;right:8px">{mode_badge}</div>
-            </div>
-            <div style="padding:12px">
-              <h2 style="font-size:14px;font-weight:600;margin:0 0 4px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{title}</h2>
-              <p style="font-size:11px;color:#71717a;margin:0">{duration:.0f}s · {product}</p>
-            </div>
-          </div>
-        </a>'''
-
-        ld_items.append(f'{{"@type":"ListItem","position":{i+1},"url":"https://openshorts.app/video/{video_id}","name":"{title}"}}')
-
-    ld_json = f'{{"@context":"https://schema.org","@type":"CollectionPage","name":"AI UGC Video Gallery","mainEntity":{{"@type":"ItemList","numberOfItems":{len(videos)},"itemListElement":[{",".join(ld_items)}]}}}}'
-
-    return f'''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI UGC Video Gallery | OpenShorts</title>
-<meta name="description" content="Browse {len(videos)} AI-generated UGC marketing videos. Create viral TikTok and Instagram Reels for your SaaS product.">
-<meta name="robots" content="index, follow">
-<meta property="og:title" content="AI UGC Video Gallery | OpenShorts">
-<meta property="og:type" content="website">
-<meta property="og:description" content="Browse AI-generated UGC marketing videos for SaaS products.">
-<script type="application/ld+json">{ld_json}</script>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{background:#0a0a0c;color:#e4e4e7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:20px;padding:20px;max-width:1400px;margin:0 auto}}
-nav{{padding:20px 40px;border-bottom:1px solid #27272a;display:flex;align-items:center;justify-content:space-between}}
-h1{{font-size:28px;font-weight:700;padding:40px 20px 0;text-align:center}}
-.subtitle{{text-align:center;color:#71717a;font-size:14px;padding:8px 20px 20px}}
-.cta{{display:inline-block;background:#8b5cf6;color:#fff;padding:10px 24px;border-radius:12px;text-decoration:none;font-weight:600;font-size:14px}}
-</style>
-</head>
-<body>
-<nav><strong style="font-size:18px">OpenShorts</strong><a href="/" class="cta">Create Your Video</a></nav>
-<h1>AI-Generated UGC Videos</h1>
-<p class="subtitle">{len(videos)} videos generated · Low Cost & Premium modes</p>
-<div class="grid">{cards_html}</div>
-<div style="text-align:center;padding:40px"><a href="/" class="cta">Create Your Own UGC Video</a></div>
-</body></html>'''
-
-
-@app.get("/video/{video_id}", response_class=HTMLResponse)
-async def video_html_page(video_id: str):
-    """SEO individual video page with og:video meta tags."""
-    import html as html_mod
-    loop = asyncio.get_running_loop()
-    videos = await loop.run_in_executor(None, list_video_gallery, 200)
-    meta = next((v for v in videos if v.get("video_id") == video_id), None)
-    if not meta:
-        raise HTTPException(status_code=404, detail="Video not found")
-
-    title = html_mod.escape(meta.get("title", "Untitled"))
-    caption = html_mod.escape(meta.get("caption", ""))
-    narration = html_mod.escape(meta.get("full_narration", ""))
-    video_url = meta.get("video_url", "")
-    actor_url = meta.get("actor_url", "")
-    duration = meta.get("duration", 0)
-    mode = meta.get("video_mode", "")
-    product = html_mod.escape(meta.get("product_name", ""))
-    product_url = html_mod.escape(meta.get("product_url", ""))
-    language = meta.get("language", "en")
-    hashtags = " ".join(meta.get("hashtags", []))
-    cost = meta.get("cost_estimate", {}).get("total", 0)
-    created = meta.get("created_at", "")
-    actor_desc = html_mod.escape(meta.get("actor_description", ""))
-
-    ld_json = f'{{"@context":"https://schema.org","@type":"VideoObject","name":"{title}","description":"{caption}","thumbnailUrl":"{actor_url}","contentUrl":"{video_url}","uploadDate":"{created}","duration":"PT{int(duration)}S","width":1080,"height":1920,"inLanguage":"{language}"}}'
-
-    mode_label = "Low Cost" if mode == "lowcost" else "Premium"
-
-    return f'''<!DOCTYPE html>
-<html lang="{language}">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} - AI UGC Video | OpenShorts</title>
-<meta name="description" content="{caption} {hashtags}">
-<meta property="og:type" content="video.other">
-<meta property="og:title" content="{title}">
-<meta property="og:description" content="{caption}">
-<meta property="og:video" content="{video_url}">
-<meta property="og:video:type" content="video/mp4">
-<meta property="og:video:width" content="1080">
-<meta property="og:video:height" content="1920">
-<meta property="og:image" content="{actor_url}">
-<meta name="twitter:card" content="player">
-<meta name="twitter:title" content="{title}">
-<meta name="twitter:image" content="{actor_url}">
-<script type="application/ld+json">{ld_json}</script>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{background:#0a0a0c;color:#e4e4e7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
-nav{{padding:20px 40px;border-bottom:1px solid #27272a;display:flex;align-items:center;gap:16px}}
-nav a{{color:#a1a1aa;text-decoration:none;font-size:14px}}
-.container{{max-width:1000px;margin:0 auto;padding:40px 20px;display:grid;grid-template-columns:1fr 1fr;gap:40px}}
-@media(max-width:768px){{.container{{grid-template-columns:1fr}}}}
-video{{width:100%;border-radius:16px;background:#000}}
-h1{{font-size:22px;font-weight:700;margin-bottom:8px}}
-.meta{{color:#71717a;font-size:13px;margin-bottom:20px}}
-.section{{margin-bottom:20px}}
-.section h2{{font-size:13px;color:#71717a;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px}}
-.section p{{font-size:14px;line-height:1.6}}
-.badge{{display:inline-block;padding:3px 10px;border-radius:9999px;font-size:11px;font-weight:700}}
-.cta{{display:inline-block;background:#8b5cf6;color:#fff;padding:10px 24px;border-radius:12px;text-decoration:none;font-weight:600;font-size:14px;margin-top:20px}}
-</style>
-</head>
-<body>
-<nav><strong>OpenShorts</strong><a href="/gallery">Gallery</a><span style="color:#3f3f46">›</span><span style="color:#e4e4e7;font-size:14px">{title}</span></nav>
-<div class="container">
-<div><video src="{video_url}" poster="{actor_url}" controls autoplay playsinline style="aspect-ratio:9/16;object-fit:cover"></video></div>
-<div>
-<h1>{title}</h1>
-<p class="meta">{duration:.0f}s · {mode_label} · ${cost:.2f} · {product}</p>
-<div class="section"><h2>Caption</h2><p>{caption}</p><p style="color:#8b5cf6;margin-top:4px">{hashtags}</p></div>
-<div class="section"><h2>Script</h2><p>{narration}</p></div>
-<div class="section"><h2>Actor</h2><p>{actor_desc}</p></div>
-{f'<div class="section"><h2>Product</h2><p><a href="{product_url}" style="color:#8b5cf6" target="_blank">{product}</a></p></div>' if product_url else ''}
-<a href="/gallery">← Back to Gallery</a>
-<br><a href="/" class="cta">Create Your Own</a>
-</div>
-</div>
-</body></html>'''
+async def saasshorts_post_disabled(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.get("/api/saasshorts/actor-gallery")
-async def saasshorts_actor_gallery():
-    """List all previously generated actor images from public S3."""
-    try:
-        loop = asyncio.get_running_loop()
-        images = await loop.run_in_executor(None, list_actor_gallery)
-        return {"images": images}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSGenerateRequest(BaseModel):
-    script: dict
-    voice_id: Optional[str] = None
-    actor_description: Optional[str] = None
-    selected_actor_url: Optional[str] = None  # Pre-selected actor image URL
-    retry_job_id: Optional[str] = None
-    video_mode: str = "lowcost"  # "lowcost" or "premium"
+async def saasshorts_actor_gallery_disabled():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.post("/api/saasshorts/generate")
-async def saasshorts_generate(
-    req: SaaSGenerateRequest,
-    x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-    x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
-):
-    """Generate a SaaS UGC video from a script. Returns a job_id for polling."""
-    fal_key = x_fal_key
-    elevenlabs_key = x_elevenlabs_key
-
-    if not fal_key:
-        raise HTTPException(status_code=400, detail="Missing fal.ai API Key (X-Fal-Key header)")
-    if not elevenlabs_key:
-        raise HTTPException(status_code=400, detail="Missing ElevenLabs API Key (X-ElevenLabs-Key header)")
-
-    # Support retry: reuse output_dir so cached assets (image, voice, head, broll) are kept
-    reused = False
-    if req.retry_job_id:
-        # Check memory first, then disk
-        old_dir = os.path.join(OUTPUT_DIR, f"saas_{req.retry_job_id}")
-        if req.retry_job_id in saas_jobs:
-            old_dir = saas_jobs[req.retry_job_id]["output_dir"]
-
-        if os.path.isdir(old_dir):
-            job_id = req.retry_job_id
-            job_output_dir = old_dir
-            reused = True
-            # Clear the 0-byte final video so pipeline re-generates it
-            for f in os.listdir(old_dir):
-                fp = os.path.join(old_dir, f)
-                if f.endswith("_final.mp4") and os.path.getsize(fp) == 0:
-                    os.remove(fp)
-            saas_jobs[job_id] = {
-                "status": "processing",
-                "logs": [f"Retrying job {job_id[:8]}... reusing cached assets from disk."],
-                "result": None,
-                "output_dir": job_output_dir,
-            }
-
-    if not reused:
-        job_id = str(uuid.uuid4())
-        job_output_dir = os.path.join(OUTPUT_DIR, f"saas_{job_id}")
-        os.makedirs(job_output_dir, exist_ok=True)
-        saas_jobs[job_id] = {
-            "status": "processing",
-            "logs": ["SaaSShorts job started."],
-            "result": None,
-            "output_dir": job_output_dir,
-        }
-
-    # If user selected a pre-generated actor, resolve it to a local path
-    selected_actor_path = None
-    if req.selected_actor_url:
-        if req.selected_actor_url.startswith("http"):
-            # Download from S3 public URL to job output dir
-            import httpx
-            try:
-                actor_local = os.path.join(job_output_dir, "selected_actor.png")
-                with httpx.Client(timeout=30.0) as client:
-                    resp = client.get(req.selected_actor_url)
-                    if resp.status_code == 200:
-                        with open(actor_local, "wb") as f:
-                            f.write(resp.content)
-                        selected_actor_path = actor_local
-            except Exception:
-                pass
-        else:
-            src = os.path.join(OUTPUT_DIR, req.selected_actor_url.replace("/videos/", ""))
-            if os.path.exists(src):
-                selected_actor_path = src
-
-    config = {
-        "fal_key": fal_key,
-        "elevenlabs_key": elevenlabs_key,
-        "voice_id": req.voice_id or "21m00Tcm4TlvDq8ikWAM",
-        "actor_description": req.actor_description,
-        "selected_actor_path": selected_actor_path,
-        "video_mode": req.video_mode,
-    }
-
-    async def run_generation():
-        await concurrency_semaphore.acquire()
-        try:
-            loop = asyncio.get_running_loop()
-
-            def log_msg(msg):
-                print(f"[SaaSShorts Job {job_id[:8]}] {msg}")
-                if job_id in saas_jobs:
-                    saas_jobs[job_id]["logs"].append(msg)
-
-            def run():
-                return generate_full_video(req.script, config, job_output_dir, log_msg)
-
-            result = await loop.run_in_executor(None, run)
-
-            if job_id in saas_jobs:
-                video_filename = result["video_filename"]
-                saas_jobs[job_id]["status"] = "completed"
-                saas_jobs[job_id]["result"] = {
-                    "video_url": f"/videos/saas_{job_id}/{video_filename}",
-                    "video_filename": video_filename,
-                    "duration": result.get("duration", 0),
-                    "cost_estimate": result.get("cost_estimate", {}),
-                    "script": req.script,
-                }
-                saas_jobs[job_id]["logs"].append("Video generation completed!")
-
-                # Upload to public gallery (non-blocking)
-                try:
-                    gallery_meta = {
-                        "title": req.script.get("title", "Untitled"),
-                        "hook_text": req.script.get("hook_text", ""),
-                        "caption": req.script.get("caption", ""),
-                        "hashtags": req.script.get("hashtags", []),
-                        "full_narration": req.script.get("full_narration", ""),
-                        "actor_description": req.script.get("actor_description", ""),
-                        "style": req.script.get("style", "ugc"),
-                        "language": req.script.get("language", "en"),
-                        "duration": result.get("duration", 0),
-                        "video_mode": req.video_mode,
-                        "product_name": req.script.get("_product_name", ""),
-                        "product_url": req.script.get("_product_url", ""),
-                        "segments": req.script.get("segments", []),
-                        "cost_estimate": result.get("cost_estimate", {}),
-                    }
-                    gallery_result = upload_video_to_gallery(
-                        video_path=result["video_path"],
-                        actor_image_path=result.get("actor_image", ""),
-                        metadata=gallery_meta,
-                        video_id=job_id[:8],
-                    )
-                    if gallery_result:
-                        saas_jobs[job_id]["result"]["gallery_video_id"] = gallery_result["video_id"]
-                        log_msg("📤 Uploaded to public gallery.")
-                except Exception as gallery_err:
-                    log_msg(f"⚠️ Gallery upload skipped: {gallery_err}")
-
-        except Exception as e:
-            print(f"[SaaSShorts] ❌ Job {job_id} failed: {e}")
-            if job_id in saas_jobs:
-                saas_jobs[job_id]["status"] = "failed"
-                saas_jobs[job_id]["logs"].append(f"Error: {str(e)}")
-        finally:
-            concurrency_semaphore.release()
-
-    asyncio.create_task(run_generation())
-
-    return {"job_id": job_id, "status": "processing"}
+async def saasshorts_generate_disabled(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.get("/api/saasshorts/status/{job_id}")
-async def saasshorts_status(job_id: str):
-    """Poll SaaSShorts job status."""
-    if job_id not in saas_jobs:
-        raise HTTPException(status_code=404, detail="SaaSShorts job not found")
-
-    job = saas_jobs[job_id]
-    return {
-        "status": job["status"],
-        "logs": job["logs"],
-        "result": job.get("result"),
-    }
+async def saasshorts_status_disabled(job_id: str):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
 
 @app.get("/api/saasshorts/voices")
-async def saasshorts_voices(
-    x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
-):
-    """List available ElevenLabs voices."""
-    if x_elevenlabs_key:
-        try:
-            loop = asyncio.get_event_loop()
-            voices = await loop.run_in_executor(
-                None, get_elevenlabs_voices, x_elevenlabs_key
-            )
-            if voices:
-                return {"voices": voices, "source": "elevenlabs"}
-        except Exception:
-            pass
+async def saasshorts_voices_disabled():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
 
-    # Fallback to default voices
-    return {
-        "voices": [
-            {"voice_id": vid, "name": name, "category": "default"}
-            for name, vid in DEFAULT_VOICES.items()
-        ],
-        "source": "defaults",
-    }
+
+@app.get("/gallery", response_class=HTMLResponse)
+async def gallery_html_page_disabled():
+    """UGC gallery page — disabled in local mode."""
+    return HTMLResponse(
+        content="<html><body style='font-family:sans-serif;background:#0a0a0c;color:#e4e4e7;padding:40px'>"
+                "<h1>Gallery Disabled</h1>"
+                "<p>The AI UGC video gallery requires cloud services that are turned off in local mode.</p>"
+                "<a href='/' style='color:#8b5cf6'>← Back to Clipper</a></body></html>",
+        status_code=200
+    )
+
+
+@app.get("/video/{video_id}", response_class=HTMLResponse)
+async def video_html_page_disabled(video_id: str):
+    """Individual video SEO page — disabled in local mode."""
+    return HTMLResponse(
+        content="<html><body style='font-family:sans-serif;background:#0a0a0c;color:#e4e4e7;padding:40px'>"
+                "<h1>Video Page Disabled</h1>"
+                "<p>Individual video pages require cloud services that are turned off in local mode.</p>"
+                "<a href='/' style='color:#8b5cf6'>← Back to Clipper</a></body></html>",
+        status_code=200
+    )
+
+# ═══════════════════════════════════════════════════════════════════════
+# SaaSShorts — DISABLED in local mode
+# AI UGC actor generation, ElevenLabs TTS, fal.ai image generation,
+# and S3 gallery upload have all been stripped out.
+# The endpoints below return 501 so the frontend can surface a clear error.
+# ═══════════════════════════════════════════════════════════════════════
+
+@app.post("/api/saasshorts/analyze")
+async def saasshorts_analyze(request: Request):
+    raise HTTPException(
+        status_code=501,
+        detail="AI UGC SaaS Shorts is disabled in local mode."
+    )
+
+@app.post("/api/saasshorts/actor-upload")
+async def saasshorts_actor_upload():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.post("/api/saasshorts/actor-options")
+async def saasshorts_actor_options(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.get("/api/saasshorts/gallery")
+async def saasshorts_gallery():
+    raise HTTPException(status_code=501, detail="AI UGC gallery is disabled in local mode.")
+
+@app.post("/api/saasshorts/post")
+async def saasshorts_post(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.get("/api/saasshorts/actor-gallery")
+async def saasshorts_actor_gallery():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.post("/api/saasshorts/generate")
+async def saasshorts_generate(request: Request):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.get("/api/saasshorts/status/{job_id}")
+async def saasshorts_status(job_id: str):
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+
+@app.get("/api/saasshorts/voices")
+async def saasshorts_voices():
+    raise HTTPException(status_code=501, detail="AI UGC is disabled in local mode.")
+

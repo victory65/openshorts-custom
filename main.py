@@ -29,15 +29,24 @@ load_dotenv()
 ASPECT_RATIO = 9 / 16
 
 GEMINI_PROMPT_TEMPLATE = """
-You are a senior short-form video editor. Read the ENTIRE transcript and word-level timestamps to choose the 3–15 MOST VIRAL moments for TikTok/IG Reels/YouTube Shorts. Each clip must be between 15 and 60 seconds long.
+You are an expert video editor specialising in high-retention short-form content.
+Analyse the ENTIRE transcript and word-level timestamps below, then extract the
+3–10 MOST viral, engaging, high-retention hooks suitable for TikTok / IG Reels /
+YouTube Shorts.
+
+⚠️ CRITICAL DURATION REQUIREMENT — NON-NEGOTIABLE:
+Each extracted highlight MUST have a duration between 65 seconds and 90 seconds long.
+Strictly do not extract or suggest any segments shorter than 65 seconds or longer than 90 seconds.
+A clip where (end - start) < 65 or (end - start) > 90 is INVALID and must not appear in the output.
 
 ⚠️ FFMPEG TIME CONTRACT — STRICT REQUIREMENTS:
-- Return timestamps in ABSOLUTE SECONDS from the start of the video (usable in: ffmpeg -ss <start> -to <end> -i <input> ...).
+- Return timestamps in ABSOLUTE SECONDS from the start of the video
+  (usable in: ffmpeg -ss <start> -to <end> -i <input> ...).
 - Only NUMBERS with decimal point, up to 3 decimals (examples: 0, 1.250, 17.350).
 - Ensure 0 ≤ start < end ≤ VIDEO_DURATION_SECONDS.
-- Each clip between 15 and 60 s (inclusive).
-- Prefer starting 0.2–0.4 s BEFORE the hook and ending 0.2–0.4 s AFTER the payoff.
-- Use silence moments for natural cuts; never cut in the middle of a word or phrase.
+- Each clip MUST satisfy: 65 ≤ (end - start) ≤ 90.
+- Prefer starting 0.2–0.4 s BEFORE the hook sentence and ending 0.2–0.4 s AFTER the payoff.
+- Cut only at silence gaps; never cut in the middle of a word or phrase.
 - STRICTLY FORBIDDEN to use time formats other than absolute seconds.
 
 VIDEO_DURATION_SECONDS: {video_duration}
@@ -50,18 +59,26 @@ WORDS_JSON (array of {{w, s, e}} where s/e are seconds):
 
 STRICT EXCLUSIONS:
 - No generic intros/outros or purely sponsorship segments unless they contain the hook.
-- No clips < 15 s or > 60 s.
+- Absolutely NO clips shorter than 65 s or longer than 90 s — these will be rejected.
+- Do not pad silence to reach the minimum; find genuinely engaging content segments.
 
-OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by predicted performance (best to worst). In the descriptions, ALWAYS include a CTA like "Follow me and comment X and I'll send you the workflow" (especially if discussing an n8n workflow):
+SELECTION STRATEGY:
+- Start each clip with a strong open-loop hook (question, surprising statement, bold claim).
+- End each clip at a satisfying resolution or clear CTA moment.
+- Prioritise segments with high-information density, emotional peaks, or knowledge reveals.
+
+OUTPUT — RETURN ONLY VALID JSON (no markdown fences, no comments).
+Order clips by predicted performance (best first).
+In descriptions, include a CTA e.g. "Follow for more and comment below!":
 {{
   "shorts": [
     {{
       "start": <number in seconds, e.g., 12.340>,
-      "end": <number in seconds, e.g., 37.900>,
-      "video_description_for_tiktok": "<description for TikTok oriented to get views>",
-      "video_description_for_instagram": "<description for Instagram oriented to get views>",
-      "video_title_for_youtube_short": "<title for YouTube Short oriented to get views 100 chars max>",
-      "viral_hook_text": "<SHORT punchy text overlay (max 10 words). MUST BE IN THE SAME LANGUAGE AS THE VIDEO TRANSCRIPT. Examples: 'POV: You realized...', 'Did you know?', 'Stop doing this!'>"
+      "end": <number in seconds, e.g., 79.500>,
+      "video_description_for_tiktok": "<TikTok caption optimised for views and engagement>",
+      "video_description_for_instagram": "<Instagram caption optimised for views and saves>",
+      "video_title_for_youtube_short": "<YouTube Short title, max 100 chars, click-bait safe>",
+      "viral_hook_text": "<SHORT punchy text overlay (max 10 words). MUST BE IN THE SAME LANGUAGE AS THE TRANSCRIPT. Examples: 'POV: You just discovered...', 'This changes everything', 'Stop scrolling!'>"
     }}
   ]
 }}
@@ -962,7 +979,16 @@ if __name__ == '__main__':
         if not clips_data or 'shorts' not in clips_data:
             print("❌ Failed to identify clips. Converting whole video as fallback.")
             output_file = os.path.join(output_dir, f"{video_title}_vertical.mp4")
-            process_video_to_vertical(input_video, output_file)
+            if process_video_to_vertical(input_video, output_file):
+                try:
+                    shorts_dir = os.path.join("output", "shorts")
+                    os.makedirs(shorts_dir, exist_ok=True)
+                    dest_path = os.path.join(shorts_dir, f"{video_title}_vertical.mp4")
+                    import shutil
+                    shutil.copy2(output_file, dest_path)
+                    print(f"   💾 Saved local copy to: {dest_path}")
+                except Exception as e:
+                    print(f"   ⚠️ Failed to save local copy to output/shorts/: {e}")
         else:
             print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
             
@@ -1003,6 +1029,16 @@ if __name__ == '__main__':
                 
                 if success:
                     print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
+                    # Save a copy directly to local './output/shorts/' directory
+                    try:
+                        shorts_dir = os.path.join("output", "shorts")
+                        os.makedirs(shorts_dir, exist_ok=True)
+                        dest_path = os.path.join(shorts_dir, clip_filename)
+                        import shutil
+                        shutil.copy2(clip_final_path, dest_path)
+                        print(f"   💾 Saved local copy to: {dest_path}")
+                    except Exception as e:
+                        print(f"   ⚠️ Failed to save local copy to output/shorts/: {e}")
                 
                 # Clean up temp cut
                 if os.path.exists(clip_temp_path):
